@@ -2,6 +2,7 @@ import os
 import sys
 import subprocess
 import re
+import tempfile
 
 def _ensure_requirements():
     try:
@@ -36,7 +37,7 @@ try:
 except ImportError:
     windnd = None
 
-__version__ = "1.0.051"
+__version__ = "1.0.052"
 
 
 class AudioRemoverApp:
@@ -46,8 +47,8 @@ class AudioRemoverApp:
         self.root = root
         self.i18n = i18n
         self.root.title(t("app.title", version=__version__))
-        self.root.geometry("880x680")
-        self.root.minsize(820, 600)
+        self.root.geometry("880x720")
+        self.root.minsize(820, 640)
 
         self.ui_queue = queue.Queue()
         self._check_ui_queue()
@@ -64,10 +65,10 @@ class AudioRemoverApp:
         self.file_path_var = tk.StringVar()
         self._detected_hw_results = None
 
-        # Serialized probe queue to prevent concurrent subprocess/GIL clashes
+        # Concurrent probe queue
         self.probe_queue = queue.Queue()
         self._probing_paths = set()
-        self._ffmpeg_probe_lock = threading.Lock()
+        self._probing_lock = threading.Lock()
         self._start_probe_worker()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -291,6 +292,21 @@ class AudioRemoverApp:
         self.entry_end = ttk.Entry(self.time_frame, textvariable=self.end_time_var, width=10, state="disabled")
         self.entry_end.pack(side="left", padx=5)
 
+        # Merge Video & Audio Option
+        self.merge_var = tk.BooleanVar(value=False)
+        self.chk_merge = ttk.Checkbutton(self.opts_frame, text=t("options.merge"), variable=self.merge_var, command=self.toggle_merge)
+        self.chk_merge.pack(anchor="w", pady=(6, 2))
+
+        self.merge_separate_var = tk.BooleanVar(value=False)
+        self.chk_merge_separate = ttk.Checkbutton(
+            self.opts_frame,
+            text=t("options.merge_separate"),
+            variable=self.merge_separate_var,
+            command=self._update_target_preview,
+            state="disabled"
+        )
+        self.chk_merge_separate.pack(anchor="w", padx=20, pady=(0, 4))
+
         # Target Output Estimation Preview
         self.preview_frame = ttk.Frame(self.opts_frame)
         self.preview_frame.pack(fill="x", pady=(8, 2))
@@ -475,6 +491,8 @@ class AudioRemoverApp:
         self.chk_trim.config(text=t("options.trim"))
         self.lbl_start_time.config(text=t("options.start_time"))
         self.lbl_end_time.config(text=t("options.end_time"))
+        self.chk_merge.config(text=t("options.merge"))
+        self.chk_merge_separate.config(text=t("options.merge_separate"))
 
         self._update_encoder_display()
         self._update_target_preview()
@@ -599,11 +617,10 @@ class AudioRemoverApp:
                         self.ffmpeg_exe, "-y", "-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.1:r=25",
                         "-c:v", enc_name, "-f", "null", "-"
                     ]
-                    with self._ffmpeg_probe_lock:
-                        res = subprocess.run(
-                            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            startupinfo=startupinfo, timeout=2.5
-                        )
+                    res = subprocess.run(
+                        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        startupinfo=startupinfo, timeout=2.5
+                    )
                     if res.returncode == 0:
                         return (enc_name, display_name)
                 except Exception:
@@ -720,11 +737,45 @@ class AudioRemoverApp:
             self.bitrate_var.set("Auto")
             self.cbo_encoder.config(state="disabled")
 
+        if hasattr(self, 'chk_merge'):
+            self.chk_merge.config(state="normal")
+
         self._update_target_preview()
+
+    def _get_queue_media_counts(self):
+        v_count = 0
+        a_count = 0
+        for item_id in self.tree.get_children():
+            if item_id in self.file_queue and not self._is_item_done(item_id):
+                info = self.file_queue[item_id].get("media_info") or {}
+                if info.get("has_video"):
+                    v_count += 1
+                elif info.get("has_audio"):
+                    a_count += 1
+        return v_count, a_count
 
     def _update_target_preview(self):
         if not hasattr(self, 'lbl_target_preview'):
             return
+
+        if getattr(self, 'merge_var', None) and self.merge_var.get():
+            v_count, a_count = self._get_queue_media_counts()
+            if v_count == 1 and a_count == 1:
+                preview_txt = t("options.preview_merge_pair")
+            elif v_count >= 2 and a_count == 0:
+                preview_txt = t("options.preview_concat_video", v_count=v_count)
+            elif v_count == 0 and a_count >= 2:
+                preview_txt = t("options.preview_concat_audio", a_count=a_count)
+            elif v_count >= 1 and a_count >= 1 and (v_count > 1 or a_count > 1):
+                if getattr(self, 'merge_separate_var', None) and self.merge_separate_var.get():
+                    preview_txt = t("options.preview_concat_separate", v_count=v_count, a_count=a_count)
+                else:
+                    preview_txt = t("options.preview_concat_and_merge", v_count=v_count, a_count=a_count)
+            else:
+                preview_txt = t("options.preview_merge_queue")
+            self.lbl_target_preview.config(text=preview_txt, foreground="#007700")
+            return
+
         if not getattr(self, 'current_selected_path', None) or not getattr(self, 'current_media_info', None):
             self.lbl_target_preview.config(text="")
             return
@@ -808,38 +859,42 @@ class AudioRemoverApp:
             while True:
                 item = self.probe_queue.get()
                 if item is None:
+                    self.probe_queue.task_done()
                     break
                 item_id, path = item
                 try:
                     if os.path.exists(path):
                         info = self._parse_media_info(path)
-                        def update():
-                            if item_id and item_id in self.file_queue:
-                                self.file_queue[item_id]["media_info"] = info
-                                self.file_queue[item_id]["size"] = info.get("filesize", "-")
-                                self.file_queue[item_id]["duration"] = info.get("duration", "-")
+                        def update(iid=item_id, p=path, inf=info):
+                            if iid and iid in self.file_queue:
+                                self.file_queue[iid]["media_info"] = inf
+                                self.file_queue[iid]["size"] = inf.get("filesize", "-")
+                                self.file_queue[iid]["duration"] = inf.get("duration", "-")
                                 try:
-                                    self.tree.set(item_id, "size", info.get("filesize", "-"))
-                                    self.tree.set(item_id, "duration", info.get("duration", "-"))
+                                    self.tree.set(iid, "size", inf.get("filesize", "-"))
+                                    self.tree.set(iid, "duration", inf.get("duration", "-"))
                                 except Exception:
                                     pass
-                            if self.current_selected_path == path:
-                                self._display_media_info(info)
+                            if self.current_selected_path == p:
+                                self._display_media_info(inf)
                         self.dispatch_ui(update)
                 except Exception:
                     pass
                 finally:
-                    self._probing_paths.discard(path)
+                    with self._probing_lock:
+                        self._probing_paths.discard(path)
                     self.probe_queue.task_done()
 
-        threading.Thread(target=worker, daemon=True).start()
+        for _ in range(4):
+            threading.Thread(target=worker, daemon=True).start()
 
     def _queue_probe_file(self, item_id, path):
         if not path or not os.path.exists(path):
             return
-        if path in self._probing_paths:
-            return
-        self._probing_paths.add(path)
+        with self._probing_lock:
+            if path in self._probing_paths:
+                return
+            self._probing_paths.add(path)
         self.probe_queue.put((item_id, path))
 
     def _display_loading_media_info(self, filename):
@@ -858,6 +913,121 @@ class AudioRemoverApp:
         self.current_media_info = None
         self._update_resolution_state()
         self._update_target_preview()
+
+    @staticmethod
+    def _format_filesize(size_bytes):
+        if size_bytes >= 1024 * 1024 * 1024:
+            return f"{size_bytes / (1024**3):.2f} GB"
+        if size_bytes >= 1024 * 1024:
+            return f"{size_bytes / (1024**2):.2f} MB"
+        return f"{size_bytes / 1024:.1f} KB"
+
+    @staticmethod
+    def _fast_parse_mp3_info(input_path, info):
+        """Fast pure-Python MP3 header parser (avoids spawning ffmpeg subprocess)."""
+        file_size = info.get("filesize_bytes", 0)
+        if file_size <= 0:
+            return False
+
+        # Bitrate tables (kbps) for Layer III
+        # [mpeg1][bitrate_idx], [mpeg2/2.5][bitrate_idx]
+        br_v1_l3 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+        br_v2_l3 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+        sr_table = {
+            3: (44100, 48000, 32000),  # MPEG 1
+            2: (22050, 24000, 16000),  # MPEG 2
+            0: (11025, 12000, 8000),   # MPEG 2.5
+        }
+
+        try:
+            with open(input_path, "rb") as f:
+                head = f.read(10)
+                audio_start = 0
+                if len(head) == 10 and head[:3] == b"ID3":
+                    flags = head[5]
+                    tag_size = (
+                        ((head[6] & 0x7F) << 21)
+                        | ((head[7] & 0x7F) << 14)
+                        | ((head[8] & 0x7F) << 7)
+                        | (head[9] & 0x7F)
+                    )
+                    audio_start = 10 + tag_size + (10 if (flags & 0x10) else 0)
+
+                audio_end = file_size
+                if file_size >= 128:
+                    f.seek(file_size - 128)
+                    if f.read(3) == b"TAG":
+                        audio_end -= 128
+
+                audio_bytes = max(audio_end - audio_start, 0)
+                if audio_bytes == 0:
+                    return False
+
+                f.seek(audio_start)
+                buf = f.read(65536)
+
+            n = len(buf)
+            i = 0
+            while i <= n - 4:
+                if buf[i] == 0xFF and (buf[i + 1] & 0xE0) == 0xE0:
+                    b1, b2, b3 = buf[i + 1], buf[i + 2], buf[i + 3]
+                    version = (b1 >> 3) & 0x03
+                    layer = (b1 >> 1) & 0x03
+                    br_idx = (b2 >> 4) & 0x0F
+                    sr_idx = (b2 >> 2) & 0x03
+                    ch_mode = (b3 >> 6) & 0x03
+
+                    if version != 1 and layer == 1 and 1 <= br_idx <= 14 and sr_idx < 3:
+                        sample_rate = sr_table[version][sr_idx]
+                        samples_per_frame = 1152 if version == 3 else 576
+                        bitrate_kbps = br_v1_l3[br_idx] if version == 3 else br_v2_l3[br_idx]
+                        is_mono = (ch_mode == 3)
+
+                        # Check Xing / Info VBR header
+                        if version == 3:
+                            xing_off = i + 4 + (17 if is_mono else 32)
+                        else:
+                            xing_off = i + 4 + (9 if is_mono else 17)
+
+                        duration_secs = None
+                        if xing_off + 12 <= n and buf[xing_off:xing_off + 4] in (b"Xing", b"Info"):
+                            x_flags = int.from_bytes(buf[xing_off + 4:xing_off + 8], "big")
+                            if x_flags & 0x01:
+                                total_frames = int.from_bytes(buf[xing_off + 8:xing_off + 12], "big")
+                                if total_frames > 0:
+                                    duration_secs = (total_frames * samples_per_frame) / float(sample_rate)
+
+                        # Check VBRI VBR header
+                        vbri_off = i + 4 + 32
+                        if duration_secs is None and vbri_off + 18 <= n and buf[vbri_off:vbri_off + 4] == b"VBRI":
+                            total_frames = int.from_bytes(buf[vbri_off + 14:vbri_off + 18], "big")
+                            if total_frames > 0:
+                                duration_secs = (total_frames * samples_per_frame) / float(sample_rate)
+
+                        # CBR fallback
+                        if duration_secs is None and bitrate_kbps > 0:
+                            duration_secs = (audio_bytes * 8.0) / (bitrate_kbps * 1000.0)
+
+                        if duration_secs and duration_secs > 0:
+                            total_s = int(duration_secs)
+                            h, rem = divmod(total_s, 3600)
+                            m, s = divmod(rem, 60)
+                            avg_kbps = int((audio_bytes * 8) / (duration_secs * 1000))
+
+                            info["duration_secs"] = duration_secs
+                            info["duration"] = f"{h:02d}:{m:02d}:{s:02d}"
+                            info["has_audio"] = True
+                            info["audio_codec"] = "mp3"
+                            info["sample_rate"] = f"{sample_rate} Hz"
+                            info["channels"] = "mono" if is_mono else "stereo"
+                            info["audio_bitrate_kbps"] = avg_kbps or bitrate_kbps
+                            info["total_bitrate_kbps"] = avg_kbps or bitrate_kbps
+                            info["bitrate"] = f"{info['total_bitrate_kbps']} kb/s"
+                            return True
+                i += 1
+        except Exception:
+            pass
+        return False
 
     def _parse_media_info(self, input_path):
         info = {
@@ -885,14 +1055,12 @@ class AudioRemoverApp:
             if os.path.exists(input_path):
                 size_bytes = os.path.getsize(input_path)
                 info["filesize_bytes"] = size_bytes
-                if size_bytes >= 1024 * 1024 * 1024:
-                    info["filesize"] = f"{size_bytes / (1024**3):.2f} GB"
-                elif size_bytes >= 1024 * 1024:
-                    info["filesize"] = f"{size_bytes / (1024**2):.2f} MB"
-                else:
-                    info["filesize"] = f"{size_bytes / 1024:.1f} KB"
+                info["filesize"] = self._format_filesize(size_bytes)
         except OSError:
             pass
+
+        if input_path.lower().endswith(".mp3") and self._fast_parse_mp3_info(input_path, info):
+            return info
 
         startupinfo = None
         if os.name == 'nt':
@@ -900,15 +1068,14 @@ class AudioRemoverApp:
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
         try:
-            with self._ffmpeg_probe_lock:
-                result = subprocess.run(
-                    [self.ffmpeg_exe, "-i", input_path],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    startupinfo=startupinfo,
-                    encoding='utf-8',
-                    errors='replace'
-                )
+            result = subprocess.run(
+                [self.ffmpeg_exe, "-probesize", "1000000", "-analyzeduration", "1000000", "-i", input_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                startupinfo=startupinfo,
+                encoding='utf-8',
+                errors='replace'
+            )
             stderr_txt = result.stderr
 
             dur_match = re.search(r"Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)", stderr_txt)
@@ -1032,12 +1199,16 @@ class AudioRemoverApp:
                 continue
 
             fname = os.path.basename(abs_p)
-            item_id = self.tree.insert("", "end", values=(fname, t("queue.status_calculating"), t("queue.status_calculating"), t("queue.status_pending")))
+            try:
+                size_str = self._format_filesize(os.path.getsize(abs_p)) if os.path.exists(abs_p) else "-"
+            except OSError:
+                size_str = "-"
+            item_id = self.tree.insert("", "end", values=(fname, size_str, t("queue.status_calculating"), t("queue.status_pending")))
             self.file_queue[item_id] = {
                 "path": abs_p,
                 "name": fname,
                 "status": "Pending",
-                "size": "-",
+                "size": size_str,
                 "duration": "-",
                 "media_info": None
             }
@@ -1103,6 +1274,8 @@ class AudioRemoverApp:
             self.lbl_queue_count.config(text=t("queue.count_empty"))
         else:
             self.lbl_queue_count.config(text=t("queue.count_files", count=count))
+        if getattr(self, 'merge_var', None) and self.merge_var.get():
+            self._update_target_preview()
 
     def _on_tree_selection_changed(self, event=None):
         selected = self.tree.selection()
@@ -1193,12 +1366,24 @@ class AudioRemoverApp:
             if self.current_selected_path and os.path.exists(self.current_selected_path):
                 self._queue_probe_file(self.current_selected_item_id, self.current_selected_path)
 
+    def toggle_merge(self):
+        is_merge = self.merge_var.get()
+        if is_merge:
+            self.mute_var.set(False)
+            self.chk_mute.config(state="disabled")
+            self.chk_merge_separate.config(state="normal")
+        else:
+            self.chk_mute.config(state="normal")
+            self.chk_merge_separate.config(state="disabled")
+        self._update_target_preview()
+
     def start_batch_processing(self):
         if not self.file_queue:
             messagebox.showwarning(t("dialogs.warning_title"), t("dialogs.queue_empty"))
             return
 
         should_mute = self.mute_var.get()
+        should_merge = self.merge_var.get()
         convert_format = self.convert_var.get()
         res_choice = self.resolution_var.get()
         bitrate_choice = self.bitrate_var.get().strip()
@@ -1214,7 +1399,7 @@ class AudioRemoverApp:
             trim_args = (start, end)
 
         is_custom_bitrate = bool(self._parse_custom_bitrate_kbps(bitrate_choice))
-        if not should_mute and not trim_args and convert_format == "None" and res_choice in ["Original", "保持原分辨率", t("options.res_original")] and not is_custom_bitrate:
+        if not should_mute and not should_merge and not trim_args and convert_format == "None" and res_choice in ["Original", "保持原分辨率", t("options.res_original")] and not is_custom_bitrate:
             messagebox.showinfo(t("dialogs.info_title"), t("dialogs.no_action_selected"))
             return
 
@@ -1228,6 +1413,43 @@ class AudioRemoverApp:
         if not items_to_process:
             messagebox.showinfo(t("dialogs.info_title"), t("dialogs.all_completed"))
             return
+
+        merge_plan = None
+        if should_merge:
+            video_items = []
+            audio_items = []
+            invalid_items = []
+            for item_id, item_data in items_to_process:
+                info = item_data.get("media_info") or self._parse_media_info(item_data["path"])
+                item_data["media_info"] = info
+                if info.get("has_video"):
+                    video_items.append((item_id, item_data))
+                elif info.get("has_audio"):
+                    audio_items.append((item_id, item_data))
+                else:
+                    invalid_items.append((item_id, item_data))
+
+            if invalid_items:
+                messagebox.showwarning(t("dialogs.warning_title"), t("dialogs.merge_invalid_files"))
+                return
+
+            if len(video_items) + len(audio_items) < 2:
+                messagebox.showwarning(t("dialogs.warning_title"), t("dialogs.merge_need_more_files"))
+                return
+
+            if self.merge_separate_var.get() and len(video_items) >= 1 and len(audio_items) >= 1 and (len(video_items) > 1 or len(audio_items) > 1):
+                if len(video_items) != len(audio_items):
+                    messagebox.showwarning(
+                        t("dialogs.warning_title"),
+                        t("dialogs.merge_pair_mismatch", v_count=len(video_items), a_count=len(audio_items))
+                    )
+                    return
+
+            merge_plan = {
+                "video_items": video_items,
+                "audio_items": audio_items,
+                "separate": bool(self.merge_separate_var.get()),
+            }
 
         self._cancel_event.clear()
         self.is_processing = True
@@ -1243,7 +1465,7 @@ class AudioRemoverApp:
 
         threading.Thread(
             target=self._batch_worker,
-            args=(items_to_process, should_mute, convert_format, trim_args, res_choice, bitrate_choice, encoder_choice),
+            args=(items_to_process, should_mute, convert_format, trim_args, res_choice, bitrate_choice, encoder_choice, merge_plan),
             daemon=True
         ).start()
 
@@ -1406,7 +1628,13 @@ class AudioRemoverApp:
         except Exception:
             pass
 
-    def _batch_worker(self, items_to_process, should_mute, convert_format, trim_args, res_choice, bitrate_choice, encoder_choice):
+    def _batch_worker(self, items_to_process, should_mute, convert_format, trim_args, res_choice, bitrate_choice, encoder_choice, merge_plan=None):
+        if merge_plan is not None:
+            self._run_merge_concat_plan(
+                merge_plan, should_mute, convert_format, trim_args, res_choice, bitrate_choice, encoder_choice
+            )
+            return
+
         total = len(items_to_process)
         success_count = 0
         fail_count = 0
@@ -1435,7 +1663,9 @@ class AudioRemoverApp:
                 progress_callback=file_progress
             )
 
-            if status_code == "cancelled":
+            if paired_handled:
+                self.dispatch_ui(self.finish_batch, paired_success_count, paired_fail_count, total)
+            elif status_code == "cancelled":
                 self.dispatch_ui(self._update_item_status, item_id, t("queue.status_cancelled"))
                 # Mark remaining items as Cancelled
                 for rem_id, _ in items_to_process[idx:]:
@@ -1449,6 +1679,549 @@ class AudioRemoverApp:
                 self.dispatch_ui(self._update_item_status, item_id, t("queue.status_failed"))
 
         self.dispatch_ui(self.finish_batch, success_count, fail_count, total)
+
+    def _build_output_path(self, base_input_path, action_suffix, should_mute, convert_format, trim_args, res_choice, bitrate_choice):
+        folder = os.path.dirname(base_input_path)
+        filename = os.path.basename(base_input_path)
+        name, ext = os.path.splitext(filename)
+
+        if convert_format != "None":
+            ext = f".{convert_format.lower()}"
+
+        res_map = {
+            "144p": 144, "240p": 240, "360p": 360, "480p": 480,
+            "720p": 720, "1080p": 1080, "1440p": 1440
+        }
+        target_h = res_map.get(res_choice)
+        target_vbr = self._parse_custom_bitrate_kbps(bitrate_choice)
+
+        suffix = action_suffix
+        if not suffix and should_mute and convert_format not in ["MP3", "FLAC"]:
+            suffix += "_muted"
+        if trim_args:
+            start_str = trim_args[0].replace(":", "-")
+            end_str = trim_args[1].replace(":", "-")
+            suffix += f"_{start_str}_to_{end_str}"
+        if target_h and convert_format not in ["MP3", "FLAC"]:
+            suffix += f"_{res_choice}"
+        if target_vbr:
+            suffix += f"_{bitrate_choice.strip().replace(' ', '')}"
+        if convert_format != "None":
+            suffix += f"_converted_{convert_format.lower()}"
+
+        if not suffix:
+            suffix = "_processed"
+
+        return os.path.join(folder, f"{name}{suffix}{ext}")
+
+    def _run_merge_concat_plan(self, merge_plan, should_mute, convert_format, trim_args, res_choice, bitrate_choice, encoder_choice):
+        video_items = merge_plan["video_items"]
+        audio_items = merge_plan["audio_items"]
+        all_items = video_items + audio_items
+        all_ids = [item_id for item_id, _ in all_items]
+        total = len(all_ids)
+
+        first_item = video_items[0][1] if video_items else audio_items[0][1]
+        display_name = first_item["name"]
+
+        self.dispatch_ui(self._set_tree_active_item, all_ids[0])
+        self.dispatch_ui(self.update_progress, 0)
+        for iid in all_ids:
+            self.dispatch_ui(self._update_item_status, iid, "🔄 0%")
+        self.dispatch_ui(self.status_var.set, t("ops.processing_merge", filename=display_name, percent=0.0))
+
+        def update_all_progress(percent):
+            self.dispatch_ui(self.update_progress, percent)
+            for iid in all_ids:
+                self.dispatch_ui(self._update_item_status, iid, f"🔄 {percent:.0f}%")
+            self.dispatch_ui(self.status_var.set, t("ops.processing_merge", filename=display_name, percent=percent))
+
+        def scaled_cb(start_pct, end_pct):
+            def cb(p):
+                scaled = start_pct + (p / 100.0) * (end_pct - start_pct)
+                update_all_progress(scaled)
+            return cb
+
+        success = False
+        msg = ""
+        status_code = "failed"
+        temp_files = []
+        paired_handled = False
+        paired_success_count = 0
+        paired_fail_count = 0
+
+        try:
+            v_len = len(video_items)
+            a_len = len(audio_items)
+
+            if v_len == 1 and a_len == 1:
+                # Case 1: 1 video + 1 audio -> merge directly
+                success, msg, status_code = self.process_single_file(
+                    video_items[0][1]["path"], should_mute, convert_format, trim_args,
+                    res_choice, bitrate_choice, encoder_choice,
+                    progress_callback=update_all_progress,
+                    merge_audio_path=audio_items[0][1]["path"]
+                )
+            elif v_len >= 2 and a_len == 0:
+                # Case 2: All videos -> concatenate videos in order
+                out_path = self._build_output_path(
+                    video_items[0][1]["path"], "_concat", should_mute, convert_format, trim_args, res_choice, bitrate_choice
+                )
+                success, msg, status_code = self._concat_media_files(
+                    video_items, is_video=True, output_path=out_path,
+                    convert_format=convert_format, res_choice=res_choice,
+                    bitrate_choice=bitrate_choice, encoder_choice=encoder_choice,
+                    trim_args=trim_args, drop_audio=should_mute,
+                    progress_callback=update_all_progress
+                )
+            elif v_len == 0 and a_len >= 2:
+                # Case 4: All audios -> concatenate audios in order
+                out_path = self._build_output_path(
+                    audio_items[0][1]["path"], "_concat", False, convert_format, trim_args, "Original", bitrate_choice
+                )
+                success, msg, status_code = self._concat_media_files(
+                    audio_items, is_video=False, output_path=out_path,
+                    convert_format=convert_format, res_choice="Original",
+                    bitrate_choice=bitrate_choice, encoder_choice=encoder_choice,
+                    trim_args=trim_args, drop_audio=False,
+                    progress_callback=update_all_progress
+                )
+            else:
+                if merge_plan.get("separate"):
+                    paired_handled = True
+                    pairs = list(zip(video_items, audio_items))
+                    pair_total = len(pairs)
+                    for idx, ((v_id, v_data), (a_id, a_data)) in enumerate(pairs, start=1):
+                        if self._cancel_event.is_set():
+                            status_code = "cancelled"
+                            for rem_v, rem_a in pairs[idx - 1:]:
+                                self.dispatch_ui(self._update_item_status, rem_v[0], t("queue.status_cancelled"))
+                                self.dispatch_ui(self._update_item_status, rem_a[0], t("queue.status_cancelled"))
+                            break
+
+                        self.dispatch_ui(self._set_tree_active_item, v_id)
+                        self.dispatch_ui(self.update_progress, 0)
+                        self.dispatch_ui(self._update_item_status, v_id, "🔄 0%")
+                        self.dispatch_ui(self._update_item_status, a_id, "🔄 0%")
+                        self.dispatch_ui(
+                            self.status_var.set,
+                            t("ops.processing_file", idx=idx, total=pair_total, filename=v_data["name"], percent=0.0)
+                        )
+
+                        def pair_progress(percent, vi=v_id, ai=a_id, p_idx=idx, fn=v_data["name"]):
+                            self.dispatch_ui(self.update_progress, percent)
+                            self.dispatch_ui(self._update_item_status, vi, f"🔄 {percent:.0f}%")
+                            self.dispatch_ui(self._update_item_status, ai, f"🔄 {percent:.0f}%")
+                            self.dispatch_ui(
+                                self.status_var.set,
+                                t("ops.processing_file", idx=p_idx, total=pair_total, filename=fn, percent=percent)
+                            )
+
+                        ok, err, code = self.process_single_file(
+                            v_data["path"], should_mute, convert_format, trim_args,
+                            res_choice, bitrate_choice, encoder_choice,
+                            progress_callback=pair_progress,
+                            merge_audio_path=a_data["path"]
+                        )
+
+                        if code == "cancelled":
+                            status_code = "cancelled"
+                            for rem_v, rem_a in pairs[idx - 1:]:
+                                self.dispatch_ui(self._update_item_status, rem_v[0], t("queue.status_cancelled"))
+                                self.dispatch_ui(self._update_item_status, rem_a[0], t("queue.status_cancelled"))
+                            break
+                        elif ok:
+                            paired_success_count += 2
+                            self.dispatch_ui(self._update_item_status, v_id, t("queue.status_done"))
+                            self.dispatch_ui(self._update_item_status, a_id, t("queue.status_done"))
+                        else:
+                            paired_fail_count += 2
+                            self.dispatch_ui(self._update_item_status, v_id, t("queue.status_failed"))
+                            self.dispatch_ui(self._update_item_status, a_id, t("queue.status_failed"))
+                else:
+                    # Case 3 (default): Multiple videos and/or multiple audios -> concat videos, concat audios, then merge
+                    need_v_concat = v_len > 1
+                    need_a_concat = a_len > 1
+
+                    if need_v_concat and need_a_concat:
+                        v_range, a_range, m_range = (0.0, 45.0), (45.0, 65.0), (65.0, 100.0)
+                    elif need_v_concat:
+                        v_range, a_range, m_range = (0.0, 60.0), None, (60.0, 100.0)
+                    else:
+                        v_range, a_range, m_range = None, (0.0, 35.0), (35.0, 100.0)
+
+                    video_src = video_items[0][1]["path"]
+                    audio_src = audio_items[0][1]["path"]
+
+                    if need_v_concat:
+                        v_ext = os.path.splitext(video_src)[1] or ".mp4"
+                        temp_v = os.path.join(tempfile.gettempdir(), f"mediatinker_v_{os.getpid()}_{id(merge_plan)}{v_ext}")
+                        temp_files.append(temp_v)
+                        ok, err, code = self._concat_media_files(
+                            video_items, is_video=True, output_path=temp_v,
+                            convert_format="None", res_choice="Original",
+                            bitrate_choice="Auto", encoder_choice=encoder_choice,
+                            trim_args=None, drop_audio=True,
+                            progress_callback=scaled_cb(*v_range)
+                        )
+                        if not ok:
+                            success, msg, status_code = ok, err, code
+                            return
+                        video_src = err  # actual output path used
+
+                    if need_a_concat:
+                        a_ext = os.path.splitext(audio_src)[1] or ".mp3"
+                        temp_a = os.path.join(tempfile.gettempdir(), f"mediatinker_a_{os.getpid()}_{id(merge_plan)}{a_ext}")
+                        temp_files.append(temp_a)
+                        ok, err, code = self._concat_media_files(
+                            audio_items, is_video=False, output_path=temp_a,
+                            convert_format="None", res_choice="Original",
+                            bitrate_choice="Auto", encoder_choice=encoder_choice,
+                            trim_args=None, drop_audio=False,
+                            progress_callback=scaled_cb(*a_range)
+                        )
+                        if not ok:
+                            success, msg, status_code = ok, err, code
+                            return
+                        audio_src = err  # actual output path used
+
+                    final_out = self._build_output_path(
+                        video_items[0][1]["path"], "_merged", should_mute, convert_format, trim_args, res_choice, bitrate_choice
+                    )
+                    success, msg, status_code = self.process_single_file(
+                        video_src, should_mute, convert_format, trim_args,
+                        res_choice, bitrate_choice, encoder_choice,
+                        progress_callback=scaled_cb(*m_range),
+                        merge_audio_path=audio_src,
+                        output_path_override=final_out
+                    )
+        finally:
+            for tf in temp_files:
+                try:
+                    if tf and os.path.exists(tf):
+                        os.remove(tf)
+                except Exception:
+                    pass
+            # Also clean up any temp files whose extension was normalized
+            for tf in list(temp_files):
+                base = os.path.splitext(tf)[0]
+                for ext in (".mp4", ".mp3", ".m4a"):
+                    cand = base + ext
+                    if cand != tf and os.path.exists(cand):
+                        try:
+                            os.remove(cand)
+                        except Exception:
+                            pass
+
+            if paired_handled:
+                self.dispatch_ui(self.finish_batch, paired_success_count, paired_fail_count, total)
+            elif status_code == "cancelled":
+                for iid in all_ids:
+                    self.dispatch_ui(self._update_item_status, iid, t("queue.status_cancelled"))
+                self.dispatch_ui(self.finish_batch, 0, 0, total)
+            elif success:
+                for iid in all_ids:
+                    self.dispatch_ui(self._update_item_status, iid, t("queue.status_done"))
+                self.dispatch_ui(self.finish_batch, total, 0, total)
+            else:
+                for iid in all_ids:
+                    self.dispatch_ui(self._update_item_status, iid, t("queue.status_failed"))
+                self.dispatch_ui(self.finish_batch, 0, total, total)
+
+    def _run_ffmpeg_process(self, cmd, expected_duration_secs=0.0, progress_callback=None, trim_args=None):
+        if self._cancel_event.is_set():
+            return -1, "Cancelled by user"
+
+        startupinfo = None
+        if os.name == 'nt':
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+
+        try:
+            self._current_process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                startupinfo=startupinfo,
+                encoding='utf-8',
+                errors='replace'
+            )
+            process = self._current_process
+        except Exception as e:
+            self._current_process = None
+            return -1, str(e)
+
+        duration_secs = expected_duration_secs
+        error_output = []
+        duration_re = re.compile(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)")
+        time_re = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+        try:
+            for line in process.stderr:
+                if self._cancel_event.is_set():
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+                    break
+
+                error_output.append(line)
+
+                if duration_secs == 0.0:
+                    match = duration_re.search(line)
+                    if match:
+                        h, m, s = match.groups()
+                        duration_secs = int(h) * 3600 + int(m) * 60 + float(s)
+                        if trim_args:
+                            try:
+                                start_t, end_t = trim_args
+                                def parse_time(t_str):
+                                    parts = t_str.split(':')
+                                    return int(parts[0])*3600 + int(parts[1])*60 + float(parts[2])
+                                trim_dur = parse_time(end_t) - parse_time(start_t)
+                                if 0 < trim_dur < duration_secs:
+                                    duration_secs = trim_dur
+                            except Exception:
+                                pass
+
+                if duration_secs > 0:
+                    match = time_re.search(line)
+                    if match:
+                        h, m, s = match.groups()
+                        current_secs = int(h) * 3600 + int(m) * 60 + float(s)
+                        percent = min((current_secs / duration_secs) * 100, 100.0)
+                        if progress_callback:
+                            progress_callback(percent)
+        except Exception:
+            pass
+
+        process.wait()
+        try:
+            if process.stderr:
+                process.stderr.close()
+        except Exception:
+            pass
+        self._current_process = None
+        return process.returncode, "".join(error_output)
+
+    def _concat_media_files(self, items, is_video, output_path, convert_format="None", res_choice="Original", bitrate_choice="Auto", encoder_choice="Auto", trim_args=None, drop_audio=False, progress_callback=None):
+        concat_list_path = None
+        try:
+            infos = []
+            total_dur = 0.0
+            for _, item_data in items:
+                info = item_data.get("media_info") or self._parse_media_info(item_data["path"])
+                item_data["media_info"] = info
+                infos.append(info)
+                total_dur += info.get("duration_secs", 0.0)
+
+            res_map = {
+                "144p": 144, "240p": 240, "360p": 360, "480p": 480,
+                "720p": 720, "1080p": 1080, "1440p": 1440
+            }
+            target_h = res_map.get(res_choice)
+            target_vbr = self._parse_custom_bitrate_kbps(bitrate_choice)
+            n = len(items)
+
+            if is_video:
+                v_codecs = {i.get("video_codec", "-") for i in infos}
+                v_res = {i.get("resolution", "-") for i in infos}
+                a_states = {i.get("has_audio", False) for i in infos}
+                a_codecs = {i.get("audio_codec", "-") for i in infos if i.get("has_audio")}
+
+                can_stream_copy = (
+                    not trim_args
+                    and convert_format == "None"
+                    and not target_h
+                    and not target_vbr
+                    and len(v_codecs) == 1 and "-" not in v_codecs
+                    and len(v_res) == 1 and "-" not in v_res
+                    and (drop_audio or (len(a_states) == 1 and (False in a_states or (len(a_codecs) == 1 and "-" not in a_codecs))))
+                )
+
+                if not can_stream_copy:
+                    ext_low = os.path.splitext(output_path)[1].lower()
+                    if ext_low not in (".mp4", ".mkv", ".mov", ".ts", ".flv"):
+                        output_path = os.path.splitext(output_path)[0] + ".mp4"
+            else:
+                a_codecs = {i.get("audio_codec", "-") for i in infos}
+                a_rates = {i.get("sample_rate", "-") for i in infos}
+                a_chans = {i.get("channels", "-") for i in infos}
+                can_stream_copy = (
+                    not trim_args
+                    and convert_format == "None"
+                    and not target_vbr
+                    and len(a_codecs) == 1 and "-" not in a_codecs
+                    and len(a_rates) == 1 and "-" not in a_rates
+                    and len(a_chans) == 1 and "-" not in a_chans
+                )
+
+                if not can_stream_copy:
+                    ext_low = os.path.splitext(output_path)[1].lower()
+                    if convert_format == "None" and ext_low not in (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".mp4"):
+                        output_path = os.path.splitext(output_path)[0] + ".mp3"
+
+            def _cleanup_output():
+                try:
+                    if os.path.exists(output_path):
+                        os.remove(output_path)
+                except Exception:
+                    pass
+
+            if can_stream_copy:
+                fd, concat_list_path = tempfile.mkstemp(prefix="mt_concat_", suffix=".txt", text=True)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    for _, item_data in items:
+                        escaped = item_data["path"].replace("'", "'\\''")
+                        f.write(f"file '{escaped}'\n")
+
+                cmd = [self.ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", concat_list_path]
+                if is_video and drop_audio:
+                    cmd.extend(["-c:v", "copy", "-an"])
+                else:
+                    cmd.extend(["-c", "copy"])
+                if output_path.lower().endswith(".mp4"):
+                    cmd.extend(["-movflags", "+faststart"])
+                cmd.append(output_path)
+
+                returncode, error_msg = self._run_ffmpeg_process(
+                    cmd, expected_duration_secs=total_dur, progress_callback=progress_callback, trim_args=trim_args
+                )
+                if self._cancel_event.is_set():
+                    _cleanup_output()
+                    return False, "Cancelled", "cancelled"
+                if returncode == 0:
+                    if progress_callback:
+                        progress_callback(100.0)
+                    return True, output_path, "done"
+                return False, error_msg, "failed"
+
+            # Re-encode using filter_complex
+            resolved_encoder = self._resolve_encoder(encoder_choice, has_custom_bitrate=bool(target_vbr)) if is_video else "libx264"
+
+            def build_filter_cmd(enc):
+                cmd = [self.ffmpeg_exe, "-y"]
+                for _, item_data in items:
+                    cmd.extend(["-i", item_data["path"]])
+
+                if is_video:
+                    # Determine target WxH from first video
+                    w0, h0 = 1280, 720
+                    res_str = infos[0].get("resolution", "-")
+                    m = re.match(r"(\d+)x(\d+)", res_str)
+                    if m:
+                        w0, h0 = int(m.group(1)), int(m.group(2))
+                    if target_h:
+                        out_h = target_h
+                        out_w = max(2, int(round(w0 * out_h / max(h0, 1) / 2.0) * 2))
+                    else:
+                        out_w = w0 if w0 % 2 == 0 else w0 + 1
+                        out_h = h0 if h0 % 2 == 0 else h0 + 1
+
+                    keep_audio = (not drop_audio) and any(i.get("has_audio") for i in infos)
+                    filter_parts = []
+                    concat_inputs = []
+
+                    for idx, info in enumerate(infos):
+                        filter_parts.append(
+                            f"[{idx}:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+                            f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{idx}]"
+                        )
+                        concat_inputs.append(f"[v{idx}]")
+                        if keep_audio:
+                            if info.get("has_audio"):
+                                filter_parts.append(
+                                    f"[{idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]"
+                                )
+                            else:
+                                dur = max(info.get("duration_secs") or 1.0, 0.1)
+                                filter_parts.append(
+                                    f"anullsrc=r=44100:cl=stereo,atrim=duration={dur}[a{idx}]"
+                                )
+                            concat_inputs.append(f"[a{idx}]")
+
+                    if keep_audio:
+                        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[outv][outa]")
+                        cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]", "-map", "[outa]"])
+                    else:
+                        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=0[outv]")
+                        cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]"])
+
+                    cmd.extend(self._get_video_encode_args(res_choice, infos[0], bitrate_choice, encoder=enc))
+                    if keep_audio:
+                        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+                    else:
+                        cmd.append("-an")
+                else:
+                    filter_parts = []
+                    concat_inputs = []
+                    for idx in range(n):
+                        filter_parts.append(
+                            f"[{idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]"
+                        )
+                        concat_inputs.append(f"[a{idx}]")
+                    filter_parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=0:a=1[outa]")
+                    cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outa]"])
+
+                    ext_low = os.path.splitext(output_path)[1].lower()
+                    abr = target_vbr or 192
+                    if convert_format == "MP3" or ext_low == ".mp3":
+                        if target_vbr:
+                            cmd.extend(["-c:a", "libmp3lame", "-b:a", f"{target_vbr}k"])
+                        else:
+                            cmd.extend(["-c:a", "libmp3lame", "-q:a", "2"])
+                    elif convert_format == "FLAC" or ext_low == ".flac":
+                        cmd.extend(["-c:a", "flac"])
+                    elif ext_low == ".wav":
+                        cmd.extend(["-c:a", "pcm_s16le"])
+                    elif ext_low == ".ogg":
+                        cmd.extend(["-c:a", "libvorbis", "-q:a", "4"])
+                    else:
+                        cmd.extend(["-c:a", "aac", "-b:a", f"{abr}k"])
+
+                if trim_args:
+                    cmd.extend(["-ss", trim_args[0], "-to", trim_args[1]])
+                if output_path.lower().endswith(".mp4"):
+                    cmd.extend(["-movflags", "+faststart"])
+                cmd.append(output_path)
+                return cmd
+
+            returncode, error_msg = self._run_ffmpeg_process(
+                build_filter_cmd(resolved_encoder),
+                expected_duration_secs=total_dur,
+                progress_callback=progress_callback,
+                trim_args=trim_args
+            )
+            if self._cancel_event.is_set():
+                _cleanup_output()
+                return False, "Cancelled", "cancelled"
+
+            if is_video and returncode != 0 and resolved_encoder != "libx264":
+                self.dispatch_ui(self.status_var.set, t("dialogs.gpu_error_fallback", filename=os.path.basename(output_path)))
+                _cleanup_output()
+                returncode, error_msg = self._run_ffmpeg_process(
+                    build_filter_cmd("libx264"),
+                    expected_duration_secs=total_dur,
+                    progress_callback=progress_callback,
+                    trim_args=trim_args
+                )
+                if self._cancel_event.is_set():
+                    _cleanup_output()
+                    return False, "Cancelled", "cancelled"
+
+            if returncode == 0:
+                if progress_callback:
+                    progress_callback(100.0)
+                return True, output_path, "done"
+            return False, error_msg, "failed"
+        except Exception as e:
+            return False, str(e), "failed"
+        finally:
+            if concat_list_path and os.path.exists(concat_list_path):
+                try:
+                    os.remove(concat_list_path)
+                except Exception:
+                    pass
 
     def finish_batch(self, success_count, fail_count, total):
         self.is_processing = False
@@ -1476,12 +2249,12 @@ class AudioRemoverApp:
                     t("dialogs.batch_error_msg", success=success_count, fail=fail_count)
                 )
 
-    def process_video(self, input_path, should_mute, convert_format, trim_args=None, res_choice="Original", bitrate_choice="Auto", encoder_choice="Auto"):
+    def process_video(self, input_path, should_mute, convert_format, trim_args=None, res_choice="Original", bitrate_choice="Auto", encoder_choice="Auto", merge_audio_path=None):
         def cb(p):
             self.dispatch_ui(self.update_progress, p)
-        return self.process_single_file(input_path, should_mute, convert_format, trim_args, res_choice, bitrate_choice, encoder_choice, progress_callback=cb)
+        return self.process_single_file(input_path, should_mute, convert_format, trim_args, res_choice, bitrate_choice, encoder_choice, progress_callback=cb, merge_audio_path=merge_audio_path)
 
-    def process_single_file(self, input_path, should_mute, convert_format, trim_args=None, res_choice="Original", bitrate_choice="Auto", encoder_choice="Auto", progress_callback=None):
+    def process_single_file(self, input_path, should_mute, convert_format, trim_args=None, res_choice="Original", bitrate_choice="Auto", encoder_choice="Auto", progress_callback=None, merge_audio_path=None, output_path_override=None):
         try:
             folder = os.path.dirname(input_path)
             filename = os.path.basename(input_path)
@@ -1497,25 +2270,38 @@ class AudioRemoverApp:
             target_h = res_map.get(res_choice)
             target_vbr = self._parse_custom_bitrate_kbps(bitrate_choice)
 
-            suffix = ""
-            if should_mute and convert_format not in ["MP3", "FLAC"]:
-                suffix += "_muted"
-            if trim_args:
-                start_str = trim_args[0].replace(":", "-")
-                end_str = trim_args[1].replace(":", "-")
-                suffix += f"_{start_str}_to_{end_str}"
-            if target_h and convert_format not in ["MP3", "FLAC"]:
-                suffix += f"_{res_choice}"
-            if target_vbr:
-                suffix += f"_{bitrate_choice.strip().replace(' ', '')}"
-            if convert_format != "None":
-                suffix += f"_converted_{convert_format.lower()}"
+            if output_path_override:
+                output_path = output_path_override
+            else:
+                suffix = ""
+                if merge_audio_path:
+                    suffix += "_merged"
+                elif should_mute and convert_format not in ["MP3", "FLAC"]:
+                    suffix += "_muted"
+                if trim_args:
+                    start_str = trim_args[0].replace(":", "-")
+                    end_str = trim_args[1].replace(":", "-")
+                    suffix += f"_{start_str}_to_{end_str}"
+                if target_h and convert_format not in ["MP3", "FLAC"]:
+                    suffix += f"_{res_choice}"
+                if target_vbr:
+                    suffix += f"_{bitrate_choice.strip().replace(' ', '')}"
+                if convert_format != "None":
+                    suffix += f"_converted_{convert_format.lower()}"
 
-            if not suffix:
-                suffix = "_processed"
+                if not suffix:
+                    suffix = "_processed"
 
-            output_path = os.path.join(folder, f"{name}{suffix}{ext}")
+                output_path = os.path.join(folder, f"{name}{suffix}{ext}")
             media_info = self._parse_media_info(input_path)
+
+            audio_info = None
+            if merge_audio_path:
+                if not media_info.get("has_video"):
+                    return False, "No video stream in input file", "failed"
+                audio_info = self._parse_media_info(merge_audio_path)
+                if not audio_info.get("has_audio"):
+                    return False, "No audio stream in selected audio file", "failed"
 
             resolved_encoder = self._resolve_encoder(encoder_choice, has_custom_bitrate=bool(target_vbr))
 
@@ -1527,28 +2313,63 @@ class AudioRemoverApp:
 
                 cmd.extend(["-i", input_path])
 
-                if target_h and convert_format not in ["MP3", "FLAC"]:
-                    cmd.extend(["-vf", f"scale=-2:{target_h}"])
+                if merge_audio_path:
+                    if trim_args:
+                        start_t, end_t = trim_args
+                        cmd.extend(["-ss", start_t, "-to", end_t])
+                    cmd.extend(["-i", merge_audio_path])
+                    cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
 
-                if convert_format in ["MP3", "FLAC"]:
-                    cmd.append("-vn")
-                    cmd.extend(self._get_audio_encode_args(convert_format, res_choice, media_info, should_mute, bitrate_choice))
-                elif convert_format == "None":
-                    if target_h or target_vbr:
-                        cmd.extend(self._get_video_encode_args(res_choice, media_info, bitrate_choice, encoder=enc))
-                        cmd.extend(self._get_audio_encode_args("None", res_choice, media_info, should_mute, bitrate_choice))
-                    else:
-                        if should_mute:
-                            cmd.extend(["-c:v", "copy", "-an"])
+                    if target_h:
+                        cmd.extend(["-vf", f"scale=-2:{target_h}"])
+
+                    if convert_format == "None":
+                        if target_h or target_vbr:
+                            cmd.extend(self._get_video_encode_args(res_choice, media_info, bitrate_choice, encoder=enc))
                         else:
-                            cmd.extend(["-c", "copy"])
-                elif convert_format == "MP4":
-                    src_vcodec = (media_info.get("video_codec") or "").lower()
-                    if not target_h and not target_vbr and "h264" in src_vcodec:
-                        cmd.extend(["-c:v", "copy"])
+                            cmd.extend(["-c:v", "copy"])
+                    else:  # MP4
+                        src_vcodec = (media_info.get("video_codec") or "").lower()
+                        if not target_h and not target_vbr and "h264" in src_vcodec:
+                            cmd.extend(["-c:v", "copy"])
+                        else:
+                            cmd.extend(self._get_video_encode_args(res_choice, media_info, bitrate_choice, encoder=enc))
+
+                    ext_acodec = (audio_info.get("audio_codec") or "").lower()
+                    if output_path.lower().endswith((".mp4", ".m4v", ".mov")):
+                        if "aac" in ext_acodec or "mp3" in ext_acodec:
+                            cmd.extend(["-c:a", "copy"])
+                        else:
+                            target_abr = min(audio_info.get("audio_bitrate_kbps") or 192, 192)
+                            target_abr = max(target_abr, 96)
+                            cmd.extend(["-c:a", "aac", "-b:a", f"{target_abr}k"])
                     else:
-                        cmd.extend(self._get_video_encode_args(res_choice, media_info, bitrate_choice, encoder=enc))
-                    cmd.extend(self._get_audio_encode_args("MP4", res_choice, media_info, should_mute, bitrate_choice))
+                        cmd.extend(["-c:a", "copy"])
+
+                    cmd.append("-shortest")
+                else:
+                    if target_h and convert_format not in ["MP3", "FLAC"]:
+                        cmd.extend(["-vf", f"scale=-2:{target_h}"])
+
+                    if convert_format in ["MP3", "FLAC"]:
+                        cmd.append("-vn")
+                        cmd.extend(self._get_audio_encode_args(convert_format, res_choice, media_info, should_mute, bitrate_choice))
+                    elif convert_format == "None":
+                        if target_h or target_vbr:
+                            cmd.extend(self._get_video_encode_args(res_choice, media_info, bitrate_choice, encoder=enc))
+                            cmd.extend(self._get_audio_encode_args("None", res_choice, media_info, should_mute, bitrate_choice))
+                        else:
+                            if should_mute:
+                                cmd.extend(["-c:v", "copy", "-an"])
+                            else:
+                                cmd.extend(["-c", "copy"])
+                    elif convert_format == "MP4":
+                        src_vcodec = (media_info.get("video_codec") or "").lower()
+                        if not target_h and not target_vbr and "h264" in src_vcodec:
+                            cmd.extend(["-c:v", "copy"])
+                        else:
+                            cmd.extend(self._get_video_encode_args(res_choice, media_info, bitrate_choice, encoder=enc))
+                        cmd.extend(self._get_audio_encode_args("MP4", res_choice, media_info, should_mute, bitrate_choice))
 
                 if output_path.lower().endswith(".mp4"):
                     cmd.extend(["-movflags", "+faststart"])

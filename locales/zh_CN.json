@@ -65,6 +65,14 @@
     "trim": "截取片段 (剪切)",
     "start_time": "开始时间 (HH:MM:SS):",
     "end_time": "结束时间 (HH:MM:SS):",
+    "merge": "合并/拼接音视频 (按列表顺序)",
+    "merge_separate": "存在多个音视频时，按顺序一一配对合并 (1个视频配1个音频)",
+    "preview_merge_pair": "[预估] 合并列表中的 1 个视频与 1 个音频",
+    "preview_concat_video": "[预估] 按顺序拼接 {v_count} 个视频文件",
+    "preview_concat_audio": "[预估] 按顺序拼接 {a_count} 个音频文件",
+    "preview_concat_and_merge": "[预估] 按顺序拼接 {v_count} 个视频与 {a_count} 个音频后合并",
+    "preview_concat_separate": "[预估] 按顺序将 {v_count} 个视频与 {a_count} 个音频一一配对合并",
+    "preview_merge_queue": "[预估] 合并/拼接列表中的音视频文件 (需至少 2 个文件)",
     "preview_flac": "[预估] 目标格式: FLAC (无损音频) | 编码器: flac",
     "preview_mp3": "[预估] 目标格式: MP3 | 音频码率: {abr} kb/s{est_txt}",
     "preview_video": "[预估] 分辨率: {res} | 视频码率: {vbr} kb/s{est_txt}",
@@ -79,6 +87,7 @@
     "cancel": "取消",
     "batch_starting": "正在启动批量处理... (0/{total})",
     "processing_file": "[{idx}/{total}] 正在处理: {filename} ({percent:.1f}%)",
+    "processing_merge": "正在合并/拼接: {filename} ({percent:.1f}%)",
     "cancelling": "正在取消批量处理...",
     "batch_cancelled": "批量处理已取消 ({success} 个完成，{rem} 个取消)",
     "batch_complete": "批量处理完成！成功: {success}，失败: {fail} (共: {total})",
@@ -106,6 +115,9 @@
     "batch_cancelled_msg": "批量处理已取消。\n- 已完成: {success}\n- 剩余未处理: {rem}",
     "all_success_msg": "全部 {count} 个文件处理完成！",
     "batch_error_msg": "批量处理完成：\n- 成功: {success}\n- 失败: {fail}\n(部分文件处理失败，请查看列表中的状态)",
-    "gpu_error_fallback": "{filename} GPU 编码失败，正在自动降级切换至 CPU 编码..."
+    "gpu_error_fallback": "{filename} GPU 编码失败，正在自动降级切换至 CPU 编码...",
+    "merge_need_more_files": "请至少在列表中添加 2 个有效的视频或音频文件进行合并/拼接。",
+    "merge_invalid_files": "列表中包含无效或无法识别的媒体文件，无法合并/拼接。",
+    "merge_pair_mismatch": "按顺序一一配对合并时，列表中的视频数量 ({v_count}) 与音频数量 ({a_count}) 必须相同。"
   }
 }

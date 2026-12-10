@@ -65,6 +65,14 @@
     "trim": "Trim Media",
     "start_time": "Start Time (HH:MM:SS):",
     "end_time": "End Time (HH:MM:SS):",
+    "merge": "Merge / Concat Video & Audio (From Queue)",
+    "merge_separate": "Pair & merge 1 video + 1 audio in order (when multiple)",
+    "preview_merge_pair": "[Target] Merge 1 video + 1 audio from queue",
+    "preview_concat_video": "[Target] Concatenate {v_count} video files in order",
+    "preview_concat_audio": "[Target] Concatenate {a_count} audio files in order",
+    "preview_concat_and_merge": "[Target] Concat {v_count} video(s) & {a_count} audio(s), then merge",
+    "preview_concat_separate": "[Target] Pair & merge {v_count} video(s) with {a_count} audio(s) in order",
+    "preview_merge_queue": "[Target] Merge / Concat files in queue (need at least 2 files)",
     "preview_flac": "[Target] Format: FLAC (Lossless Audio) | Encoder: flac",
     "preview_mp3": "[Target] Format: MP3 | Audio Bitrate: {abr} kb/s{est_txt}",
     "preview_video": "[Target] Resolution: {res} | Video Bitrate: {vbr} kb/s{est_txt}",
@@ -79,6 +87,7 @@
     "cancel": "Cancel",
     "batch_starting": "Batch processing starting... (0/{total})",
     "processing_file": "[{idx}/{total}] Processing: {filename} ({percent:.1f}%)",
+    "processing_merge": "Merging / Concatenating: {filename} ({percent:.1f}%)",
     "cancelling": "Cancelling batch processing...",
     "batch_cancelled": "Batch cancelled. ({success} completed, {rem} cancelled)",
     "batch_complete": "Batch complete! Succeeded: {success}, Failed: {fail} (Total: {total})",
@@ -106,6 +115,9 @@
     "batch_cancelled_msg": "Batch processing was cancelled.\n- Completed: {success}\n- Remaining: {rem}",
     "all_success_msg": "All {count} file(s) processed successfully!",
     "batch_error_msg": "Batch finished:\n- Succeeded: {success}\n- Failed: {fail}\n(Some files failed to process, check status column)",
-    "gpu_error_fallback": "GPU error on {filename}. Falling back to CPU..."
+    "gpu_error_fallback": "GPU error on {filename}. Falling back to CPU...",
+    "merge_need_more_files": "Please add at least 2 valid video or audio files to the queue to merge or concatenate.",
+    "merge_invalid_files": "The queue contains invalid or unrecognized media files.",
+    "merge_pair_mismatch": "For 1-to-1 paired merging, the number of videos ({v_count}) must match the number of audios ({a_count})."
   }
 }
