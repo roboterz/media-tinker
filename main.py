@@ -37,7 +37,7 @@ try:
 except ImportError:
     windnd = None
 
-__version__ = "1.0.052"
+__version__ = "1.0.053"
 
 
 class AudioRemoverApp:
