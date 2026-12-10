@@ -1639,9 +1639,7 @@ class AudioRemoverApp:
                 progress_callback=file_progress
             )
 
-            if paired_handled:
-                self.dispatch_ui(self.finish_batch, paired_success_count, paired_fail_count, total)
-            elif status_code == "cancelled":
+            if status_code == "cancelled":
                 self.dispatch_ui(self._update_item_status, item_id, t("queue.status_cancelled"))
                 # Mark remaining items as Cancelled
                 for rem_id, _ in items_to_process[idx:]:
