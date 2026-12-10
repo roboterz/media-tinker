@@ -147,21 +147,6 @@ class AudioRemoverApp:
         self.btn_clear = ttk.Button(toolbar_frame, text=t("queue.btn_clear"), command=self.clear_file_queue)
         self.btn_clear.pack(side="left", padx=4)
 
-        # Language dropdown selector in UI
-        self.cbo_lang = ttk.Combobox(
-            toolbar_frame,
-            values=list(self.i18n.SUPPORTED_LOCALES.values()),
-            state="readonly",
-            width=9,
-            font=("Segoe UI", 8)
-        )
-        self.cbo_lang.set(self.i18n.SUPPORTED_LOCALES.get(self.i18n.get_locale(), "简体中文"))
-        self.cbo_lang.bind("<<ComboboxSelected>>", self._on_lang_combo_selected)
-        self.cbo_lang.pack(side="right", padx=(2, 0))
-
-        self.lbl_lang_icon = ttk.Label(toolbar_frame, text="🌐", font=("Segoe UI", 9))
-        self.lbl_lang_icon.pack(side="right", padx=(4, 0))
-
         self.lbl_queue_count = ttk.Label(toolbar_frame, text=t("queue.count_empty"), foreground="#666666", font=("Segoe UI", 8))
         self.lbl_queue_count.pack(side="right", padx=(4, 6))
 
@@ -377,21 +362,12 @@ class AudioRemoverApp:
 
         self.root.config(menu=self.menubar)
 
-    def _on_lang_combo_selected(self, event=None):
-        selected_display = self.cbo_lang.get()
-        for code, name in self.i18n.SUPPORTED_LOCALES.items():
-            if name == selected_display:
-                self.change_language(code)
-                break
-
     def change_language(self, locale_code):
         if locale_code != self.i18n.get_locale():
             self.i18n.set_locale(locale_code)
 
     def _on_locale_changed(self, locale_code):
         self.lang_var.set(locale_code)
-        display_name = self.i18n.SUPPORTED_LOCALES.get(locale_code, "English")
-        self.cbo_lang.set(display_name)
         self._update_ui_language()
 
     def _update_ui_language(self):
